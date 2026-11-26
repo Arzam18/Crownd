@@ -56,7 +56,7 @@ namespace see {
 
             if ((value = SEE_VALUE[pc] - value) < res) break;
 
-            fromBit = _blsi_u64(atks);
+            fromBit = atks & (U64(0) - atks);
 
             occ ^= fromBit;
             atkers ^= fromBit;
