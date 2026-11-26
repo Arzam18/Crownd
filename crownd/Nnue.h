@@ -8,7 +8,6 @@
 #include <cstring>
 #include <fstream>
 #include <type_traits>
-#include <immintrin.h>
 
 namespace nnue {
 
@@ -1024,7 +1023,12 @@ namespace nnue {
             repeat<OUT>([&](auto k) { store_q(l3 + k * W32, cvtepi32_epi8(screlu(l2Sum[k]))); });
         }
 
-#if HAS_AVX512
+#if defined(CROWN_ARM64)
+        // NEON is 128-bit, while the final layer has 32 input bytes. Accumulate
+        // two 16-byte dot-product blocks into the same four output lanes.
+        vec l3Sum = dpbusd(zero, load(l3), load(net.l3W[bkt]));
+        l3Sum = dpbusd(l3Sum, load(l3 + 16), load(net.l3W[bkt] + 16));
+#elif HAS_AVX512
         vec l3Sum = dpbusd(zero, zext(load_h(l3)), zext(load_h(net.l3W[bkt])));
 #else
         vec l3Sum = dpbusd(zero, load(l3), load(net.l3W[bkt]));

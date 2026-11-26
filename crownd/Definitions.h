@@ -1,8 +1,14 @@
 #ifndef DEFINITIONS_H
 #define DEFINITIONS_H
 
-#include <immintrin.h>
 #include <stdint.h>
+#if defined(__aarch64__) || defined(_M_ARM64)
+    #define CROWN_ARM64 1
+    #include <arm_neon.h>
+#elif defined(__x86_64__) || defined(_M_X64) || defined(_M_IX86)
+    #define CROWN_X86 1
+    #include <immintrin.h>
+#endif
 #include <type_traits>
 #include <cstdio>
 #include "AttackTables.h"
@@ -11,7 +17,13 @@
 #if !defined(_MSC_VER)
 #define __forceinline inline __attribute__((always_inline))
 #define __declspec(X) __attribute__((X))
-#define __popcnt64(X) _mm_popcnt_u64(X)
+    #if defined(CROWN_ARM64)
+        #define __popcnt64(X) __builtin_popcountll((unsigned long long)(X))
+        #define _MM_HINT_T0 3
+        #define _mm_prefetch(P, H) __builtin_prefetch((P), 0, 3)
+    #else
+        #define __popcnt64(X) _mm_popcnt_u64(X)
+    #endif
 #endif
 
 #if defined(__AVX512F__) && defined(__AVX512BW__)
@@ -23,6 +35,24 @@
 #endif
 
 namespace defs {
+    // Software PEXT for targets without BMI2. Sliding attack masks are small
+    // (at most a dozen relevant bits), so this portable implementation keeps
+    // the existing occupancy-indexed attack tables usable on AArch64.
+    inline constexpr U64 extractBits(U64 value, U64 mask) noexcept {
+#if defined(__BMI2__) && defined(CROWN_X86)
+        return _pext_u64(value, mask);
+#else
+        U64 result = 0;
+        U64 outputBit = 1;
+        while (mask) {
+            const U64 lowest = mask & (~mask + 1);
+            if (value & lowest) result |= outputBit;
+            mask &= mask - 1;
+            outputBit <<= 1;
+        }
+        return result;
+#endif
+    }
 #define StartPosition "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 #define KiwiPete "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq -"
 #define EndGame "5nk1/pp3pp1/2p4p/q7/2PPB2P/P5P1/1P5K/3Q4 w - - 1 28"
@@ -31,11 +61,18 @@ namespace defs {
 #define Pos5 "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8"
 #define Pos6 "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10"
 
-#define Bitloop(X) for(;X; X = _blsr_u64(X))
-#define BitReset(X) _blsr_u64(X)
-#define SquareOf(X) _tzcnt_u64(X)
+#if defined(CROWN_ARM64)
+    #define Bitloop(X) for (; (X); (X) &= ((X) - 1))
+    #define BitReset(X) ((X) & ((X) - 1))
+    #define SquareOf(X) ((X) ? __builtin_ctzll((unsigned long long)(X)) : 64)
+    #define Ms1b(X) ((X) ? (63 - __builtin_clzll((unsigned long long)(X))) : -1)
+#else
+    #define Bitloop(X) for(;X; X = _blsr_u64(X))
+    #define BitReset(X) _blsr_u64(X)
+    #define SquareOf(X) _tzcnt_u64(X)
+    #define Ms1b(X) (63 - __lzcnt64(X))
+#endif
 #define Swap(X) __builtin_bswap64(X)
-#define Ms1b(X) (63 - __lzcnt64(X))
 #define Bitcount(X) __popcnt64(X)
 #define GetBit(X, S) (X & 1ULL << S)
 #define SetBit(X, S) (X |= 1ULL << S)
@@ -1385,7 +1422,7 @@ namespace defs {
 
 		__forceinline constexpr U64 operator[](const U64 blocker) const
 		{
-			return AttackPtr[_pext_u64(blocker, Mask)];
+			return AttackPtr[extractBits(blocker, Mask)];
 		}
 	};
 
@@ -1400,7 +1437,7 @@ namespace defs {
 
 		__forceinline constexpr U64 operator[](const U64 blocker) const
 		{
-			return AttackPtr[_pext_u64(blocker, Mask)];
+			return AttackPtr[extractBits(blocker, Mask)];
 		}
 	};
 
@@ -1559,20 +1596,20 @@ namespace defs {
 	}
 
 	ForceInline U64 getBishopAttackZone(int square, U64 occupancy, U64 mask) {
-		return BISHOP_ATTACK_ZONES[square * 256 + _pext_u64(occupancy, mask)];
+		return BISHOP_ATTACK_ZONES[square * 256 + extractBits(occupancy, mask)];
 	}
 	ForceInline U64 getRookAttackZone(int square, U64 occupancy, U64 mask) {
-		return ROOK_ATTACK_ZONES[square * 256 + _pext_u64(occupancy, mask)];
+		return ROOK_ATTACK_ZONES[square * 256 + extractBits(occupancy, mask)];
 	}
 
 	template <bool side>
 	ForceInline U64 getBishopAttackZoneCastle(U64 occupancy) {
-		return BISHOP_ATTACK_ZONE_CASTLE[side][_pext_u64(occupancy, BISHOP_ATTACK_ZONE_CASTLE_MASK[side])];
+		return BISHOP_ATTACK_ZONE_CASTLE[side][extractBits(occupancy, BISHOP_ATTACK_ZONE_CASTLE_MASK[side])];
 	}
 
 	template <bool side>
 	ForceInline U64 getRookAttackZoneCastle(U64 occupancy) {
-		return ROOK_ATTACK_ZONE_CASTLE[side][_pext_u64(occupancy, ROOK_ATTACK_ZONE_CASTLE_MASK[side])];
+		return ROOK_ATTACK_ZONE_CASTLE[side][extractBits(occupancy, ROOK_ATTACK_ZONE_CASTLE_MASK[side])];
 	}
 
 	template <bool side>
