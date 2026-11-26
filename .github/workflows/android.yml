@@ -1,1 +1,124 @@
+name: Build Crownd Android ARM64
 
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'crownd/**'
+      - 'Makefile'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Crownd ARM64 NEON and DotProd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Crownd
+        uses: actions/checkout@v4
+
+      - name: Install Android NDK r30
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r30
+          add-to-path: false
+
+      - name: Verify Android toolchain
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CXX="$TOOLCHAIN/aarch64-linux-android24-clang++"
+          OBJDUMP="$TOOLCHAIN/llvm-objdump"
+          test -x "$CXX"
+          test -x "$OBJDUMP"
+          "$CXX" --version
+          "$CXX" --target=aarch64-linux-android24 -march=armv8-a+simd -dM -E -x c++ /dev/null | grep -q '__aarch64__'
+          "$CXX" --target=aarch64-linux-android24 -march=armv8.2-a+dotprod -dM -E -x c++ /dev/null | grep -q '__ARM_FEATURE_DOTPROD'
+          echo "Android ARM64 API 24 compiler and DotProd target are available."
+
+      - name: Download and verify Crownd 1.0 NNUE
+        run: |
+          set -euo pipefail
+          mkdir -p crownd dist
+          curl -fL --retry 3 --retry-delay 2 \
+            "https://github.com/thomashuijbregts/Crownd/releases/download/v1.0/nnue_1.0.bin" \
+            -o crownd/nnue.bin
+          echo "c6c3ae9cb7729bfc46f65bb532179ff2ff96e05280f1dbc6d936bd503963d902  crownd/nnue.bin" | sha256sum --check
+          test -s crownd/nnue.bin
+          ls -lh crownd/nnue.bin
+
+      - name: Build NEON and DotProd executables
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CXX="$TOOLCHAIN/aarch64-linux-android24-clang++"
+          COMMON_FLAGS="-std=c++20 -O3 -flto -fno-stack-protector -fexceptions -ffunction-sections -fdata-sections -fuse-ld=lld -static-libstdc++ -pthread -Wl,--gc-sections -Wl,-z,max-page-size=16384"
+
+          mkdir -p dist
+          cd crownd
+
+          echo "Building ARM64 NEON baseline..."
+          make -f ../Makefile \
+            CXX="$CXX" \
+            ARCH="armv8-a+simd" \
+            EXE="../dist/crownd-1.0-android-arm64-neon" \
+            CXXFLAGS="$COMMON_FLAGS -march=armv8-a+simd"
+          mv ../dist/crownd-1.0-android-arm64-neon.exe ../dist/crownd-1.0-android-arm64-neon
+
+          echo "Building ARM64 DotProd..."
+          make -f ../Makefile \
+            CXX="$CXX" \
+            ARCH="armv8.2-a+dotprod" \
+            EXE="../dist/crownd-1.0-android-arm64-dotprod" \
+            CXXFLAGS="$COMMON_FLAGS -march=armv8.2-a+dotprod"
+          mv ../dist/crownd-1.0-android-arm64-dotprod.exe ../dist/crownd-1.0-android-arm64-dotprod
+
+      - name: Verify Android executables and real SDOT code
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          OBJDUMP="$TOOLCHAIN/llvm-objdump"
+          NEON="dist/crownd-1.0-android-arm64-neon"
+          DOTPROD="dist/crownd-1.0-android-arm64-dotprod"
+
+          for binary in "$NEON" "$DOTPROD"; do
+            test -s "$binary"
+            file "$binary"
+            readelf -h "$binary" | grep -q 'AArch64'
+            readelf -l "$binary" | grep -q '/system/bin/linker64'
+            if readelf -d "$binary" | grep -q 'libc++_shared.so'; then
+              echo "Unexpected libc++_shared.so dependency: $binary" >&2
+              exit 1
+            fi
+          done
+
+          "$OBJDUMP" -d --mattr=+dotprod "$DOTPROD" > dist/crownd-dotprod.disasm
+          if ! grep -Eiq '[[:space:]]sdot[[:space:]]' dist/crownd-dotprod.disasm; then
+            echo "ERROR: DotProd binary contains no SDOT instruction." >&2
+            grep -Ei 'dot|smlal|smull|madd' dist/crownd-dotprod.disasm | head -40 || true
+            exit 1
+          fi
+          echo "Verified SDOT instructions in $DOTPROD"
+          rm -f dist/crownd-dotprod.disasm
+
+      - name: Upload Android ARM64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Crownd-Android-ARM64-NEON-DotProd
+          path: |
+            dist/crownd-1.0-android-arm64-neon
+            dist/crownd-1.0-android-arm64-dotprod
+          if-no-files-found: error
+          compression-level: 0
